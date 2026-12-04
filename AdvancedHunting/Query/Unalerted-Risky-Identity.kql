@@ -1,0 +1,122 @@
+// ============================================================
+// Chasse : identité à risque non alertée
+//          + LOLBins sur ses postes + réseau sortant TI / LOLBin
+// MITRE : T1078, T1218, T1059.001, T1071, T1105
+// ============================================================
+let Lookback = 1d;
+let AlertLookback = 7d;
+let TiLookback = 30d;
+let Lolbins = dynamic(["certutil.exe","mshta.exe","rundll32.exe","regsvr32.exe","wmic.exe",
+                       "bitsadmin.exe","msbuild.exe","installutil.exe","cmstp.exe","msiexec.exe"]);
+// --- 1. Entités déjà couvertes par une alerte (à exclure) ---
+let AlertedAccounts = AlertEvidence
+    | where Timestamp > ago(AlertLookback)
+    | where EntityType == "User" and isnotempty(AccountUpn)
+    | extend AccountUpn = tolower(AccountUpn)
+    | distinct AccountUpn;
+let AlertedDevices = AlertEvidence
+    | where Timestamp > ago(AlertLookback)
+    | where isnotempty(DeviceId)
+    | distinct DeviceId;
+// --- 2. Signaux UEBA (Sentinel) — score 0-100 ---
+let UebaSignals = BehaviorAnalytics
+    | where TimeGenerated > ago(Lookback)
+    | where InvestigationPriority >= 5
+    | where isnotempty(UserPrincipalName)
+    | project SignalTime   = todatetime(TimeGenerated),
+              AccountUpn   = tolower(tostring(UserPrincipalName)),
+              SignalScore  = toreal(InvestigationPriority) * 10,
+              SignalSource = "UEBA",
+              SignalDetail = tostring(strcat(ActionType, " | ", SourceIPAddress));
+// --- 3. Connexions Entra ID risquées réussies — score 0-100 ---
+let RiskySignins = EntraIdSignInEvents
+    | where Timestamp > ago(Lookback)
+    | where ErrorCode == 0
+    | where RiskLevelDuringSignIn >= 50 or RiskLevelAggregated >= 50
+    | project SignalTime   = todatetime(Timestamp),
+              AccountUpn   = tolower(tostring(AccountUpn)),
+              SignalScore  = toreal(max_of(coalesce(RiskLevelDuringSignIn, 0), coalesce(RiskLevelAggregated, 0))),
+              SignalSource = "EntraRiskySignIn",
+              SignalDetail = tostring(strcat(Application, " | ", IPAddress, " | ", Country));
+// --- 4. Identités suspectes, hors alertes existantes ---
+let SuspiciousIdentities = materialize(
+    union UebaSignals, RiskySignins
+    | where isnotempty(AccountUpn) and AccountUpn !in (AlertedAccounts)
+    | summarize FirstSignal   = min(SignalTime),
+                LastSignal    = max(SignalTime),
+                IdentityScore = max(SignalScore),
+                SignalSources = make_set(SignalSource),
+                SignalDetails = make_set(SignalDetail, 20)
+        by AccountUpn);
+let SuspUpns = SuspiciousIdentities | project AccountUpn;
+// --- 5. LOLBins / PowerShell offensif exécutés par ces comptes ---
+let LolbinActivity = DeviceProcessEvents
+    | where Timestamp > ago(Lookback)
+    | where FileName in~ (Lolbins)
+        or (FileName in~ ("powershell.exe","pwsh.exe")
+            and (ProcessCommandLine has_any ("encodedcommand","FromBase64String","DownloadString","IEX")
+                 or ProcessCommandLine contains " -enc"))
+    | extend AccountUpn = tolower(coalesce(AccountUpn, InitiatingProcessAccountUpn))
+    | where AccountUpn in (SuspUpns)
+    | where DeviceId !in (AlertedDevices)
+    | summarize LolbinCount = count(),
+                Lolbins     = make_set(FileName, 20),
+                SampleCmds  = make_set(ProcessCommandLine, 10),
+                Devices     = make_set(DeviceName, 10),
+                FirstExec   = min(Timestamp),
+                LastExec    = max(Timestamp)
+        by AccountUpn;
+// --- 6. Threat Intel active (IP, domaines, hôtes extraits des URL) ---
+let TiIndicators = materialize(
+    ThreatIntelIndicators
+    | where TimeGenerated > ago(TiLookback)
+    | where ObservableKey in ("ipv4-addr:value", "domain-name:value", "url:value")
+    | project TimeGenerated, Id, ObservableKey, ObservableValue, Confidence, IsActive, IsDeleted, Revoked, Tags
+    | summarize arg_max(TimeGenerated, *) by Id                 // dernière version de chaque indicateur
+    | where IsActive == true and IsDeleted != true and Revoked != true
+    | extend Indicator = tolower(ObservableValue)
+    | extend Indicator = iff(ObservableKey == "url:value", tostring(parse_url(Indicator).Host), Indicator)
+    | where isnotempty(Indicator)
+    | summarize TiConfidence = max(Confidence), TiTags = make_set(tostring(Tags), 5) by Indicator);
+let TiIp     = TiIndicators | project RemoteIP   = Indicator, TiIpConfidence  = TiConfidence, TiIpTags  = TiTags;
+let TiDomain = TiIndicators | project RemoteHost = Indicator, TiDomConfidence = TiConfidence, TiDomTags = TiTags;
+// --- 7. Réseau sortant des comptes suspects : match TI ou LOLBin qui sort sur Internet ---
+let NetworkActivity = DeviceNetworkEvents
+    | where Timestamp > ago(Lookback)
+    | where ActionType == "ConnectionSuccess" and RemoteIPType == "Public"
+    | where InitiatingProcessAccountUpn in~ (SuspUpns)
+    | where DeviceId !in (AlertedDevices)
+    | extend AccountUpn = tolower(InitiatingProcessAccountUpn),
+             RemoteHost = tolower(extract(@"^(?:https?://)?([^/:]+)", 1, RemoteUrl))
+    | lookup kind=leftouter TiIp on RemoteIP
+    | lookup kind=leftouter TiDomain on RemoteHost
+    | extend IsTiHit      = isnotnull(TiIpConfidence) or isnotnull(TiDomConfidence),
+             IsLolbinNet  = InitiatingProcessFileName in~ (Lolbins)
+    | where IsTiHit or IsLolbinNet
+    | summarize TiHits         = countif(IsTiHit),
+                LolbinNetConns = countif(IsLolbinNet),
+                RemoteTargets  = make_set(strcat(InitiatingProcessFileName, " -> ",
+                                     coalesce(RemoteHost, RemoteIP), ":", RemotePort), 20),
+                TiContext      = make_set_if(strcat(tostring(TiIpTags), tostring(TiDomTags)), IsTiHit, 10),
+                FirstNet       = min(Timestamp),
+                LastNet        = max(Timestamp)
+        by AccountUpn;
+// --- 8. Corrélation et scoring ---
+SuspiciousIdentities
+| join kind=leftouter LolbinActivity on AccountUpn
+| project-away AccountUpn1
+| join kind=leftouter NetworkActivity on AccountUpn
+| project-away AccountUpn1
+| extend LolbinCount    = coalesce(LolbinCount, long(0)),
+         TiHits         = coalesce(TiHits, long(0)),
+         LolbinNetConns = coalesce(LolbinNetConns, long(0))
+| extend TotalScore = IdentityScore
+                    + iff(LolbinCount > 0,    30.0, 0.0)
+                    + iff(TiHits > 0,         40.0, 0.0)
+                    + iff(LolbinNetConns > 0, 20.0, 0.0)
+                    + 10.0 * array_length(SignalSources)
+| where LolbinCount > 0 or TiHits > 0 or LolbinNetConns > 0 or array_length(SignalSources) > 1
+| project AccountUpn, TotalScore, IdentityScore, SignalSources, TiHits, LolbinNetConns, LolbinCount,
+          Lolbins, RemoteTargets, TiContext, Devices, SampleCmds, SignalDetails,
+          FirstSignal, LastSignal, FirstExec, FirstNet, LastNet
+| order by TotalScore desc
