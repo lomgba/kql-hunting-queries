@@ -54,3 +54,20 @@ Elle fait ressortir les comptes qui **cumulent plusieurs signaux faibles** sans 
 | **6** | Indicateurs TI actifs (IP, domaines, hôtes extraits des URL), dernière version de chaque indicateur. |
 | **7** | Connexions sortantes publiques réussies de ces comptes qui correspondent à la TI **ou** sont initiées par un LOLBin. |
 | **8** | Jointure, calcul du score, filtre « au moins deux signaux corrélés », ajout des colonnes requises par la détection (`Timestamp`, `ReportId`, `DeviceId`). |
+
+## 3. Scoring
+
+| Composante | Points |
+|---|---|
+| `IdentityScore` (max des signaux UEBA ×10 ou risque Entra) | 50 – 100 |
+| Au moins une exécution de LOLBin / PowerShell offensif | +30 |
+| Au moins une correspondance Threat Intel | +40 |
+| Au moins une connexion Internet initiée par un LOLBin | +20 |
+| Par source d'identité distincte (UEBA, Entra) | +10 |
+
+Une ligne n'est conservée que si : `LolbinCount > 0` **ou** `TiHits > 0` **ou** `LolbinNetConns > 0` **ou** les deux sources d'identité sont présentes.
+
+---
+
+
+
