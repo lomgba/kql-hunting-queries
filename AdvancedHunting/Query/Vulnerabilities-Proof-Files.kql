@@ -49,3 +49,27 @@ appareil
     isnotempty(Logiciels), "🔴 Impacté",
     "🟢 Non impacté (selon le dernier inventaire)")
 | project DeviceName, Statut, Severite, Logiciels, Chemins, Correctif, DernierSignal = Timestamp
+
+
+// Ces serveurs sont-ils impactés par ce CVE ?
+let serveurs = dynamic(["srvcert01", "srviisitg001", "srviisstg112"]);
+let cve = "CVE-2026-142748";
+let liste =
+    print Serveur = serveurs
+    | mv-expand Serveur to typeof(string)
+    | extend Serveur = tolower(Serveur);
+let appareils =
+    DeviceInfo
+    | where Timestamp > ago(7d)
+    | extend Serveur = tolower(tostring(split(DeviceName, ".")[0]))
+    | where Serveur in (serveurs)
+    | summarize arg_max(Timestamp, DeviceName, OnboardingStatus) by DeviceId, Serveur;
+let vulns =
+    DeviceTvmSoftwareVulnerabilities
+    | where CveId == cve
+    | where DeviceId in ((appareils | project DeviceId))
+    | join kind=leftouter (
+        DeviceTvmSoftwareEvidenceBeta
+        | project DeviceId, SoftwareVendor, SoftwareName, SoftwareVersion, DiskPaths
+    ) on DeviceId, SoftwareVendor, SoftwareName, SoftwareVersion
+    | summarize Logiciels =
