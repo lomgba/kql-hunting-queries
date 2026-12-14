@@ -1,0 +1,21 @@
+// Serveurs vulnérables ET exposés sur Internet, avec les chemins des fichiers
+let cve = "CVE-2026-105519";
+let exposes =
+    DeviceInfo
+    | where Timestamp > ago(7d)
+    | summarize arg_max(Timestamp, IsInternetFacing, PublicIP, AdditionalFields) by DeviceId
+    | where IsInternetFacing == true
+    | extend RaisonExposition = tostring(parse_json(AdditionalFields).InternetFacingReason)
+    | project DeviceId, PublicIP, RaisonExposition;
+DeviceTvmSoftwareVulnerabilities
+| where CveId == cve
+| where DeviceName startswith "srv"
+| join kind=inner exposes on DeviceId
+| join kind=leftouter (
+    DeviceTvmSoftwareEvidenceBeta
+    | project DeviceId, SoftwareVendor, SoftwareName, SoftwareVersion, DiskPaths
+) on DeviceId, SoftwareVendor, SoftwareName, SoftwareVersion
+| mv-expand DiskPath = DiskPaths to typeof(string)
+| summarize Chemins = make_set(DiskPath)
+    by DeviceName, PublicIP, RaisonExposition, SoftwareName, SoftwareVersion, RecommendedSecurityUpdate
+| order by DeviceName asc
