@@ -19,3 +19,33 @@ DeviceTvmSoftwareVulnerabilities
 | summarize Chemins = make_set(DiskPath)
     by DeviceName, PublicIP, RaisonExposition, SoftwareName, SoftwareVersion, RecommendedSecurityUpdate
 | order by DeviceName asc
+
+
+// Ce serveur est-il impacté par ce CVE ?
+let serveur = "srvcert01";
+let cve = "CVE-2026-142748";
+let appareil =
+    DeviceInfo
+    | where Timestamp > ago(7d)
+    | where DeviceName startswith serveur
+    | summarize arg_max(Timestamp, DeviceId, DeviceName, OSPlatform, OnboardingStatus) by DeviceId;
+let vulns =
+    DeviceTvmSoftwareVulnerabilities
+    | where CveId == cve
+    | where DeviceId in ((appareil | project DeviceId))
+    | join kind=leftouter (
+        DeviceTvmSoftwareEvidenceBeta
+        | project DeviceId, SoftwareVendor, SoftwareName, SoftwareVersion, DiskPaths
+    ) on DeviceId, SoftwareVendor, SoftwareName, SoftwareVersion
+    | summarize Logiciels = make_set(strcat(SoftwareName, " ", SoftwareVersion)),
+                Chemins = make_set(DiskPaths),
+                Correctif = make_set(RecommendedSecurityUpdate),
+                Severite = take_any(VulnerabilitySeverityLevel)
+        by DeviceId;
+appareil
+| join kind=leftouter vulns on DeviceId
+| extend Statut = case(
+    OnboardingStatus != "Onboarded", "⚠️ Non intégré à Defender : impossible de conclure",
+    isnotempty(Logiciels), "🔴 Impacté",
+    "🟢 Non impacté (selon le dernier inventaire)")
+| project DeviceName, Statut, Severite, Logiciels, Chemins, Correctif, DernierSignal = Timestamp
